@@ -8,6 +8,16 @@ const supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
 const DB='mellowtunes-v3',T='tracks',P='playlists';
 let db,songs=[],lists=[],current=null,queue=[],qi=0,repeat='off',shuffle=false,filter='all',coverFor=null,user=null,syncBusy=false;
 const $=x=>document.getElementById(x),a=$('audio');
+function applyTheme(theme){
+ const dark=theme==='dark';
+ document.documentElement.dataset.theme=dark?'dark':'light';
+ const btn=$('themeToggle');
+ if(btn){btn.textContent=dark?'☀️ Light mode':'🌙 Dark mode';btn.setAttribute('aria-label',dark?'Switch to light mode':'Switch to dark mode');btn.title=dark?'Switch to light mode':'Switch to dark mode'}
+ const meta=document.querySelector('meta[name="theme-color"]');if(meta)meta.content=dark?'#171516':'#f7e9e5';
+ try{localStorage.setItem('kuxi-theme',dark?'dark':'light')}catch(e){}
+}
+$('themeToggle').onclick=()=>applyTheme(document.documentElement.dataset.theme==='dark'?'light':'dark');
+applyTheme(document.documentElement.dataset.theme||'light');
 const id=()=>crypto.randomUUID?crypto.randomUUID():String(Date.now())+Math.random();
 function say(s){let e=$('toast');e.textContent=s;e.classList.add('show');setTimeout(()=>e.classList.remove('show'),2600)}
 function req(store,mode,fn){return new Promise((ok,no)=>{let q=db.transaction(store,mode).objectStore(store);let r=fn(q);r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)})}
@@ -120,10 +130,39 @@ async function downloadSong(remote){
  await put(T,{id:remote.id,name:remote.title,artist:remote.artist||'Your music',blob:aud.data,ext:fileExt(remote.audio_path),cover,download:false,liked:!!remote.liked,added:Date.now()});
 }
 async function syncPlaylists(){
+ // Compare per-playlist timestamps so edits made on either device can win.
  const local=await all(P);
- if(local.length){const payload=local.map(p=>({id:p.id,user_id:user.id,name:p.name,song_ids:p.ids||[]}));const u=await supabase.from('playlists').upsert(payload,{onConflict:'id'});if(u.error)throw u.error}
  const r=await supabase.from('playlists').select('*');if(r.error)throw r.error;
- for(const p of r.data||[]){const old=local.find(x=>x.id===p.id);if(!old)await put(P,{id:p.id,name:p.name,ids:p.song_ids||[],cover:null});}
+ const remoteRows=r.data||[];
+ for(const p of local){
+  const remote=remoteRows.find(x=>x.id===p.id);
+  const localTime=Number(p.updatedAt||0);
+  const remoteTime=remote?.updated_at?new Date(remote.updated_at).getTime():0;
+  if(!remote || localTime>=remoteTime){
+   let coverPath=p.coverPath||remote?.cover_path||null;
+   if(p.cover){
+    const ext=(p.cover.type||'image/jpeg').includes('png')?'png':'jpg';
+    coverPath=`${user.id}/playlists/${p.id}.${ext}`;
+    const cu=await supabase.storage.from(BUCKET).upload(coverPath,p.cover,{upsert:true,contentType:p.cover.type||'image/jpeg'});
+    if(cu.error)throw cu.error;
+   }
+   const u=await supabase.from('playlists').upsert({id:p.id,user_id:user.id,name:p.name,song_ids:p.ids||[],cover_path:coverPath,updated_at:new Date(Math.max(localTime,Date.now())).toISOString()},{onConflict:'id'});
+   if(u.error)throw u.error;
+   p.updatedAt=Math.max(localTime,Date.now());p.coverPath=coverPath;await put(P,p);
+  }else{
+   let cover=null;
+   if(remote.cover_path){const c=await supabase.storage.from(BUCKET).download(remote.cover_path);if(!c.error)cover=c.data}
+   await put(P,{id:remote.id,name:remote.name,ids:remote.song_ids||[],cover,coverPath:remote.cover_path||null,updatedAt:remoteTime});
+  }
+ }
+ // Bring down playlists created on the other device.
+ for(const remote of remoteRows){
+  if(!local.some(p=>p.id===remote.id)){
+   let cover=null;
+   if(remote.cover_path){const c=await supabase.storage.from(BUCKET).download(remote.cover_path);if(!c.error)cover=c.data}
+   await put(P,{id:remote.id,name:remote.name,ids:remote.song_ids||[],cover,coverPath:remote.cover_path||null,updatedAt:remote.updated_at?new Date(remote.updated_at).getTime():0});
+  }
+ }
 }
 async function syncCloud(showMessage=false){
  if(!user||syncBusy||!navigator.onLine)return;
@@ -151,8 +190,33 @@ function page(k){document.querySelectorAll('.page').forEach(x=>x.classList.add('
 document.querySelectorAll('[data-page]').forEach(b=>b.onclick=()=>page(b.dataset.page));
 $('importA').onclick=$('importB').onclick=()=>$('files').click();$('files').onchange=e=>{importFiles(e.target.files);e.target.value=''};
 document.querySelectorAll('[data-filter]').forEach(b=>b.onclick=()=>{filter=b.dataset.filter;draw()});
-$('createPlaylist').onclick=async()=>{let n=prompt('Playlist name?');if(n&&n.trim()){await put(P,{id:id(),name:n.trim(),ids:[],cover:null});refresh();if(user)syncCloud()}};
-function openList(k){let p=lists.find(x=>x.id===k);let target=$('playlistSongs');let items=p.ids.map(i=>songs.find(s=>s.id===i)).filter(Boolean);target.innerHTML=`<h2>${safe(p.name)}</h2><p><button id="addSongs">＋ Add songs</button> <button id="rename">Rename</button> <button id="deleteList">Delete playlist</button></p><div class="list">${items.length?items.map(row).join(''):'<div class="empty">No songs in this playlist yet.</div>'}</div>`;bind(target);$('addSongs').onclick=async()=>{let avail=songs.filter(s=>!p.ids.includes(s.id));let ans=prompt('Type song numbers separated by commas:\n'+avail.map((s,i)=>(i+1)+'. '+s.name).join('\n'));if(ans){ans.split(',').map(x=>parseInt(x)-1).filter(i=>i>=0&&i<avail.length).forEach(i=>p.ids.push(avail[i].id));await put(P,p);refresh();openList(k);if(user)syncCloud()}};$('rename').onclick=async()=>{let n=prompt('New playlist name',p.name);if(n){p.name=n;await put(P,p);refresh();openList(k);if(user)syncCloud()}};$('deleteList').onclick=async()=>{if(confirm('Delete playlist?')){await del(P,k);target.innerHTML='';refresh();if(user){await supabase.from('playlists').delete().eq('id',k)}}}}
+$('createPlaylist').onclick=async()=>{let n=prompt('Playlist name?');if(n&&n.trim()){await put(P,{id:id(),name:n.trim(),ids:[],cover:null,updatedAt:Date.now()});await refresh();if(user)syncCloud()}};
+function openList(k){
+ let p=lists.find(x=>x.id===k);if(!p)return;
+ let target=$('playlistSongs'),items=p.ids.map(i=>songs.find(s=>s.id===i)).filter(Boolean);
+ target.innerHTML=`<div class="playlist-detail-head"><div class="playlist-detail-cover">${p.cover?`<img src="${URL.createObjectURL(p.cover)}">`:'♫'}</div><div><h2>${safe(p.name)}</h2><small>${items.length} songs</small></div></div>
+ <p class="playlist-tools"><button id="addSongs">＋ Add songs</button> <button id="playlistPicture">▧ Change picture</button> <button id="rename">Rename</button> <button id="deleteList">Delete playlist</button></p>
+ <div class="list">${items.length?items.map(row).join(''):'<div class="empty">No songs in this playlist yet.</div>'}</div>`;
+ bind(target);
+ $('addSongs').onclick=()=>{
+  const available=songs.filter(s=>!p.ids.includes(s.id));
+  if(!available.length){say('All your songs are already in this playlist');return}
+  const overlay=document.createElement('div');overlay.className='song-picker-backdrop';
+  overlay.innerHTML=`<div class="song-picker"><div class="picker-head"><div><h3>Add songs</h3><small>Select the songs you want to add.</small></div><button type="button" id="closePicker">×</button></div><input id="pickerSearch" placeholder="Search songs..."><div class="picker-list">${available.map(s=>`<label class="picker-song"><input type="checkbox" value="${s.id}"><span class="picker-thumb">${s.cover?`<img src="${URL.createObjectURL(s.cover)}">`:'♫'}</span><span><b>${safe(s.name)}</b><small>${safe(s.artist||'Your music')}</small></span></label>`).join('')}</div><div class="picker-actions"><span id="selectedCount">0 selected</span><button type="button" id="confirmSongs">Add selected songs</button></div></div>`;
+  document.body.appendChild(overlay);
+  const checks=()=>{const n=overlay.querySelectorAll('.picker-list input:checked').length;overlay.querySelector('#selectedCount').textContent=n+' selected'};
+  overlay.querySelectorAll('.picker-list input').forEach(c=>c.onchange=checks);
+  overlay.querySelector('#pickerSearch').oninput=e=>{const q=e.target.value.toLowerCase();overlay.querySelectorAll('.picker-song').forEach(label=>label.hidden=!label.textContent.toLowerCase().includes(q))};
+  overlay.querySelector('#closePicker').onclick=()=>overlay.remove();
+  overlay.onclick=e=>{if(e.target===overlay)overlay.remove()};
+  overlay.querySelector('#confirmSongs').onclick=async()=>{const selected=[...overlay.querySelectorAll('.picker-list input:checked')].map(c=>c.value);p.ids.push(...selected);p.updatedAt=Date.now();await put(P,p);overlay.remove();await refresh();openList(k);if(user)syncCloud();say(selected.length+' song(s) added')};
+ };
+ $('playlistPicture').onclick=()=>{playlistCoverFor=k;$('playlistCoverFile').click()};
+ $('rename').onclick=async()=>{let n=prompt('New playlist name',p.name);if(n&&n.trim()){p.name=n.trim();p.updatedAt=Date.now();await put(P,p);await refresh();openList(k);if(user)syncCloud()}};
+ $('deleteList').onclick=async()=>{if(confirm('Delete playlist?')){await del(P,k);target.innerHTML='';await refresh();if(user){const r=await supabase.from('playlists').delete().eq('id',k);if(r.error)say('Playlist deleted locally; cloud update failed')}}};
+}
+let playlistCoverFor=null;
+$('playlistCoverFile').onchange=async e=>{const f=e.target.files[0],p=lists.find(x=>x.id===playlistCoverFor);if(f&&p){p.cover=f;p.coverPath=null;p.updatedAt=Date.now();await put(P,p);await refresh();openList(p.id);if(user){try{await syncPlaylists();say('Playlist picture synced')}catch(err){say('Picture saved locally; cloud sync failed')}}}e.target.value=''};
 $('cover').onchange=async e=>{let f=e.target.files[0],s=songs.find(x=>x.id===coverFor);if(f&&s){s.cover=f;await put(T,s);refresh();if(user){try{await uploadSong(s)}catch(err){say('Cover saved locally; cloud upload failed')}}}e.target.value=''};
 $('play').onclick=()=>current?(a.paused?a.play():a.pause()):songs[0]&&playId(songs[0].id);a.onplay=()=>$('play').textContent='Ⅱ';a.onpause=()=>$('play').textContent='▶';$('next').onclick=()=>next(1);$('prev').onclick=()=>{if(a.currentTime>3)a.currentTime=0;else next(-1)};
 $('repeat').onclick=()=>{repeat=repeat==='off'?'all':repeat==='all'?'one':'off';$('repeat').classList.toggle('active',repeat!=='off');$('repeatMode').textContent=repeat==='one'?'1':'';$('repeat').title='Repeat '+repeat;save()};
