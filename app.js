@@ -6,7 +6,7 @@ const BUCKET = "mellowtunes";
 const supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
 
 const DB='mellowtunes-v3',T='tracks',P='playlists';
-let db,songs=[],lists=[],current=null,queue=[],qi=0,repeat='off',shuffle=false,filter='all',coverFor=null,user=null,syncBusy=false;
+let db,songs=[],lists=[],current=null,queue=[],qi=0,repeat='off',shuffle=false,filter='all',coverFor=null,user=null,syncBusy=false,realtimeChannel=null,syncTimer=null;
 const $=x=>document.getElementById(x),a=$('audio');
 function applyTheme(theme){
  const dark=theme==='dark';
@@ -138,7 +138,7 @@ async function syncPlaylists(){
   const remote=remoteRows.find(x=>x.id===p.id);
   const localTime=Number(p.updatedAt||0);
   const remoteTime=remote?.updated_at?new Date(remote.updated_at).getTime():0;
-  if(!remote || localTime>=remoteTime){
+  if(!remote || localTime>remoteTime+1000){
    let coverPath=p.coverPath||remote?.cover_path||null;
    if(p.cover){
     const ext=(p.cover.type||'image/jpeg').includes('png')?'png':'jpg';
@@ -146,10 +146,11 @@ async function syncPlaylists(){
     const cu=await supabase.storage.from(BUCKET).upload(coverPath,p.cover,{upsert:true,contentType:p.cover.type||'image/jpeg'});
     if(cu.error)throw cu.error;
    }
-   const u=await supabase.from('playlists').upsert({id:p.id,user_id:user.id,name:p.name,song_ids:p.ids||[],cover_path:coverPath,updated_at:new Date(Math.max(localTime,Date.now())).toISOString()},{onConflict:'id'});
+   const stamp=localTime||Date.now();
+   const u=await supabase.from('playlists').upsert({id:p.id,user_id:user.id,name:p.name,song_ids:p.ids||[],cover_path:coverPath,updated_at:new Date(stamp).toISOString()},{onConflict:'id'});
    if(u.error)throw u.error;
-   p.updatedAt=Math.max(localTime,Date.now());p.coverPath=coverPath;await put(P,p);
-  }else{
+   p.updatedAt=stamp;p.coverPath=coverPath;await put(P,p);
+  }else if(remoteTime>localTime+1000){
    let cover=null;
    if(remote.cover_path){const c=await supabase.storage.from(BUCKET).download(remote.cover_path);if(!c.error)cover=c.data}
    await put(P,{id:remote.id,name:remote.name,ids:remote.song_ids||[],cover,coverPath:remote.cover_path||null,updatedAt:remoteTime});
@@ -170,7 +171,14 @@ async function syncCloud(showMessage=false){
  try{
   const remote=await supabase.from('songs').select('*');if(remote.error)throw remote.error;
   const cloudRows=remote.data||[],cloudIds=new Set(cloudRows.map(x=>x.id)),local=await all(T);
-  for(const s of local){if(!cloudIds.has(s.id)){await uploadSong(s)}else{const r=cloudRows.find(x=>x.id===s.id);if(r&&!!r.liked!==!!s.liked){const u=await supabase.from('songs').update({liked:!!s.liked}).eq('id',s.id);if(u.error)throw u.error}}}
+  const pendingUploads=local.filter(s=>!cloudIds.has(s.id));
+  // Upload a few tracks concurrently to reduce total wait time without flooding mobile connections.
+  let uploadIndex=0;
+  const workers=Array.from({length:Math.min(3,pendingUploads.length)},async()=>{
+   while(uploadIndex<pendingUploads.length){const item=pendingUploads[uploadIndex++];await uploadSong(item)}
+  });
+  await Promise.all(workers);
+  for(const s of local){if(cloudIds.has(s.id)){const r=cloudRows.find(x=>x.id===s.id);if(r&&!!r.liked!==!!s.liked){const u=await supabase.from('songs').update({liked:!!s.liked}).eq('id',s.id);if(u.error)throw u.error}}}
   const refreshed=await supabase.from('songs').select('*');if(refreshed.error)throw refreshed.error;
   const localIds=new Set((await all(T)).map(x=>x.id));
   for(const r of refreshed.data||[]){if(!localIds.has(r.id))await downloadSong(r)}
@@ -224,14 +232,26 @@ $('shuffle').onclick=()=>{shuffle=!shuffle;$('shuffle').classList.toggle('active
 a.ontimeupdate=()=>{if(a.duration){$('progress').value=a.currentTime/a.duration*1000;$('elapsed').textContent=clock(a.currentTime);$('duration').textContent=clock(a.duration)}};
 $('progress').oninput=()=>{if(a.duration)a.currentTime=$('progress').value/1000*a.duration};$('volume').oninput=()=>{a.volume=+$('volume').value;save()};$('likeCurrent').onclick=()=>current&&like(current);
 $('search').oninput=()=>{let q=$('search').value.toLowerCase();page('library');let hits=songs.filter(s=>(s.name+' '+s.artist).toLowerCase().includes(q));$('songs').innerHTML=hits.length?hits.map(row).join(''):'<div class="empty">No matching songs.</div>';bind($('songs'))};
-function net(){$('network').textContent=navigator.onLine?'● Online':'● Offline';if(navigator.onLine&&user)syncCloud()}
+function scheduleRealtimeSync(){
+ if(syncTimer)clearTimeout(syncTimer);
+ syncTimer=setTimeout(()=>{syncTimer=null;if(user&&navigator.onLine)syncCloud()},900);
+}
+function startRealtime(){
+ if(realtimeChannel){supabase.removeChannel(realtimeChannel);realtimeChannel=null}
+ if(!user||!navigator.onLine)return;
+ realtimeChannel=supabase.channel('kuxi-cloud-'+user.id)
+  .on('postgres_changes',{event:'*',schema:'public',table:'songs'},scheduleRealtimeSync)
+  .on('postgres_changes',{event:'*',schema:'public',table:'playlists'},scheduleRealtimeSync)
+  .subscribe((status)=>{if(status==='SUBSCRIBED'){$('cloudStatus').textContent='Live sync connected · '+new Date().toLocaleTimeString()}});
+}
+function net(){$('network').textContent=navigator.onLine?'● Online':'● Offline';if(navigator.onLine&&user){startRealtime();syncCloud() }else if(!navigator.onLine&&realtimeChannel){supabase.removeChannel(realtimeChannel);realtimeChannel=null}}
 addEventListener('online',net);addEventListener('offline',net);
 makeAuthUI();
 (async()=>{
  db=await new Promise((ok,no)=>{let r=indexedDB.open(DB,1);r.onupgradeneeded=()=>{r.result.createObjectStore(T,{keyPath:'id'});r.result.createObjectStore(P,{keyPath:'id'})};r.onsuccess=()=>ok(r.result);r.onerror=()=>no(r.error)});
  await refresh();net();let st=JSON.parse(localStorage.getItem('mellow-player')||'{}');repeat=st.repeat||'off';shuffle=!!st.shuffle;a.volume=st.volume??.8;$('volume').value=a.volume;$('repeatMode').textContent=repeat==='one'?'1':'';$('repeat').classList.toggle('active',repeat!=='off');$('shuffle').classList.toggle('active',shuffle);
  if('serviceWorker'in navigator)navigator.serviceWorker.register('./sw.js').catch(()=>{});
- const session=await supabase.auth.getSession();user=session.data.session?.user||null;setAuthUI();if(user)await syncCloud();
- supabase.auth.onAuthStateChange((_event,session)=>{user=session?.user||null;setAuthUI();if(user)setTimeout(()=>syncCloud(),0)});
+ const session=await supabase.auth.getSession();user=session.data.session?.user||null;setAuthUI();if(user){await syncCloud();startRealtime()}
+ supabase.auth.onAuthStateChange((_event,session)=>{user=session?.user||null;setAuthUI();if(user)setTimeout(()=>{startRealtime();syncCloud()},0);else if(realtimeChannel){supabase.removeChannel(realtimeChannel);realtimeChannel=null}});
  if(st.current){let s=songs.find(x=>x.id===st.current);if(s){current=s.id;$('title').textContent=s.name;$('artist').textContent=s.artist||'Your music';queue=st.queue||songs.map(x=>x.id);qi=st.qi||0}}
 })();

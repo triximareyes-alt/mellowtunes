@@ -21,7 +21,7 @@
 @media(max-width:700px){.playlist-detail-cover{width:82px;height:82px}.playlist-tools button{font-size:10px;padding:9px}.song-picker{padding:14px}}
 
 
-/* KuXi Tunes theme switch */
+/* Triksin Tunes theme switch */
 .header-tools{display:flex;align-items:center;gap:10px}
 #themeToggle{white-space:nowrap;border:1px solid var(--line);background:var(--white);color:var(--brown);border-radius:22px;padding:11px 14px;font-size:11px}
 :root[data-theme="dark"]{color-scheme:dark;--cream:#171516;--white:#242123;--pink:#49353b;--rose:#d59aa5;--brown:#f0e7e5;--muted:#b3a5a5;--line:#3a3337}
